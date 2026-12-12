@@ -1,0 +1,19 @@
+# Everything here is either rebuilt inside the image or not needed at runtime.
+#
+# dist is the one that matters: `npm run build` runs `tsc --build`, which is
+# incremental and reads tsconfig.tsbuildinfo out of dist. A dist/ copied in from
+# the build host can therefore make the image's own build a no-op and ship
+# host-compiled output. It is git-ignored, so this only bites a local
+# `docker build`, never a build from a fresh checkout.
+dist
+node_modules
+
+# Test sources are in the tsconfig program, so without this they would be
+# compiled into the Lambda image. Nothing at runtime imports them, and the
+# deploy build has no business failing over test code. Verified that `tsc
+# --build` is happy with this include matching nothing, because task.ts still
+# matches - the emitted image is byte-for-byte the same shape as before.
+test
+
+.git
+.github

@@ -39,8 +39,10 @@ Incoming webhook requests are authenticated by validating the `Skydio-Verificati
 | `SKYDIO_API_TOKEN` | API Token from Skydio Cloud: Settings > API Tokens. Needs read access to Vehicles, Flights, Flight Telemetry, Live Telemetry & read/write access to Webhooks. Live Telemetry is a scope of its own - a token with Flight Telemetry can list vehicles and pull completed flight tracks but will still be rejected by the Live Telemetry websocket. Scopes are fixed when the token is generated, so widening them means issuing a new token |
 | `SKYDIO_API_URL` | Skydio Cloud API base - default `https://api.skydio.com/api` |
 | `SKYDIO_STREAM_URL` | Live Telemetry websocket base - region specific, default `wss://stream.skydio.com`. The RTSPS video host is derived from this, so the region only has to be set once |
-| `SKYDIO_API_TOKEN_ID` | API Token **ID**, not the secret - copyable at any time from Settings > API Tokens. RTSPS streams are digest authenticated, so the video URL is only playable when this is set. See the warning below |
+| `SKYDIO_API_TOKEN_ID` | API Token **ID**, not the secret - copyable at any time from Settings > API Tokens. RTSPS streams are digest authenticated, so the stream cannot be opened without it. Where that credential ends up depends on `SKYDIO_VIDEO_DELIVERY` - see the warning below |
 | `SKYDIO_VIDEO_STREAM` | Camera stream to attach to the vehicle CoT: `color`, `thermal`, or `none` (default `color`) |
+| `SKYDIO_VIDEO_DELIVERY` | How the stream reaches a client: `direct` (Skydio's URL on the CoT - default, unchanged behaviour) or `lease` (CloudTAK pulls the stream and the CoT carries the lease's HLS URL) |
+| `SKYDIO_VIDEO_LEASE_GRACE` | `lease` mode only. Seconds after the last frame that a drone keeps its video URL, default `300`. Long enough to change a battery and resume on the same URL; once it elapses the next stream gets a new one. Must stay above the schedule interval |
 | `WEBHOOK_URL` | Public URL of this Layer's webhook endpoint (webhooks API Gateway base + `/<layer UUID>`). If set, the scheduled run registers it with Skydio Cloud automatically |
 | `WEBHOOK_VERIFY` | Validate the `Skydio-Verification` JWT on incoming requests (default `true`) |
 | `STREAM_DURATION` | Max seconds of Live Telemetry streaming per scheduled run (default `55`) |
@@ -82,13 +84,75 @@ Skydio publishes **RTSPS only** - h264 over TCP/TLS on port 322, digest authenti
 RTMP endpoint. An X10 exposes two streams (`color` and `thermal`) but a CoT carries a single video
 detail, so `SKYDIO_VIDEO_STREAM` selects which one.
 
-> ⚠️ Setting `SKYDIO_API_TOKEN_ID` embeds `<token_id>:<token_secret>` into the video URL, because
-> that is the only way Skydio's digest auth can be satisfied by a TAK client. That URL is broadcast
-> in the CoT to every client subscribed to the Layer's channels, and ATAK persists it in its video
-> library. Anyone who receives the CoT holds a working API token for the organization. Leave
-> `SKYDIO_API_TOKEN_ID` unset to publish the URL without credentials - the stream will not play
-> unaided, but nothing is leaked. For a wider audience, front the stream with a CloudTAK video lease
-> instead, as `etl-verkada` does.
+> ⚠️ With `SKYDIO_VIDEO_DELIVERY=direct`, setting `SKYDIO_API_TOKEN_ID` embeds
+> `<token_id>:<token_secret>` into the video URL, because that is the only way Skydio's digest auth
+> can be satisfied by a TAK client. That URL is broadcast in the CoT to every client subscribed to
+> the Layer's channels, and ATAK persists it in its video library. Anyone who receives the CoT holds
+> a working API token for the organization. Leave `SKYDIO_API_TOKEN_ID` unset to publish the URL
+> without credentials - the stream will not play unaided, but nothing is leaked. Or set
+> `SKYDIO_VIDEO_DELIVERY=lease`, below, which keeps the credential server-side and publishes an
+> ordinary HLS URL instead.
+>
+> **The task says this in its own logs**, on every invocation where the configuration can
+> actually publish a credential: `direct`, with a Token ID set, and video not switched off. It is
+> logged as `warn - ` rather than `not ok - ` because nothing has failed and `direct` is the
+> default. The scoping is deliberate: with no Token ID nothing is embedded, with video off no URL
+> is attached,
+> and a stream URL that arrived from a webhook is published as it came, without credentials. A
+> warning on every `direct` Layer regardless would be noise, and noise is what gets a real
+> warning ignored.
+
+### `SKYDIO_VIDEO_DELIVERY=lease`
+
+Rather than putting a credential on every device, have CloudTAK pull the stream and hand clients an
+ordinary HLS URL - the same approach `etl-verkada` takes. `SKYDIO_API_TOKEN_ID` is then required and
+is used **server-side only**; it never reaches a CoT.
+
+Each streaming aircraft gets one CloudTAK video lease, keyed by `source_id` on its serial:
+
+- Leases are created and renewed **once per scheduled invocation**, not per submission. A CoT goes
+  out every `SUBMIT_INTERVAL` seconds for the whole `STREAM_DURATION` budget, so minting from the
+  submission path would mean tens of lease writes a minute per aircraft.
+- The lease pulls the `rtsp_url` from the webhook where one has been received, otherwise the
+  constructed URL - with credentials injected either way, because Skydio sends the webhook URL
+  without them and MediaMTX is refused with a 401 exactly as a TAK client is.
+- **The URL rotates between streams, and holds still during one.** The lease `path` is a
+  server-side `randomUUID`, so a URL is unguessable to begin with; rotation is what stops an
+  old one being replayed. The lease is renewed on every invocation a stream is running - so the
+  URL never changes under a client that is watching - and simply not renewed when the stream
+  stops. A lease found past its expiry is released, which makes the next stream mint a fresh
+  path. The expiry CloudTAK already stores is the only clock involved: the ETL keeps no state
+  of its own and has nothing to get out of step with the fleet.
+- **`SKYDIO_VIDEO_LEASE_GRACE` is how long a stream may be off the air before it loses its
+  URL**, default `300` seconds. It is deliberately not zero: a dropped link, a paused stream
+  and a battery change are indistinguishable from here, and releasing on each of them would
+  rotate the URL several times inside one sortie. Resume inside the window and the stream keeps
+  its URL; stay down past it and the next stream gets a new one. Renewal happens once per
+  scheduled invocation, so the real window is this value plus up to one schedule interval after
+  the last frame.
+- **It must stay comfortably above the schedule interval**, or a lease can expire while an
+  aircraft is still streaming and the URL will change under anyone watching. The schema floor of
+  60 seconds cannot catch that on its own, because it depends on the schedule rather than on the
+  value, so the task reads the Layer's own `rate(...)` and logs a warning when the grace period
+  is under twice the interval - the margin that survives one missed invocation. A `cron(...)`
+  schedule can be irregular, so no interval is inferred from one and no warning is raised.
+- Releasing also stops a Layer accumulating one lease for every aircraft it has ever seen.
+- `secure` is left off deliberately. A secure lease IS usable by a Task - the credentials come
+  back in the lease object beside the templated protocol URL, and the caller substitutes them.
+  This Task does not, because substituting them would put `user:pass` back into the CoT marker,
+  which is the leak `lease` delivery exists to remove. The unguessable lease path is the
+  protection instead.
+- A lease that cannot be minted means that marker carries **no** video detail for that run. It does
+  not fall back to Skydio's URL, which would put a button on the map that fails on every device.
+- `SKYDIO_API_TOKEN_ID` is **required** in this mode. Without it CloudTAK would pull the stream
+  unauthenticated and Skydio would answer 401, so no lease is requested at all and the reason is
+  logged - a lease nothing can pull is the same dead video button by another route.
+
+> ⚠️ CloudTAK builds HLS lease URLs with port `9997` hardcoded. That is right when the media
+> server is reached on its own ports, and wrong where it sits behind a reverse proxy terminating TLS
+> on 443, in which case the port has to come off the URL before it will play. This ETL passes on the
+> URL CloudTAK gives it, so a proxied media server is something to address in CloudTAK rather than
+> here.
 
 A public demo stream needs no token and is useful for checking playback:
 `rtsps://stream.skydio.com/demo/Skydio/color` (and `/thermal`).
@@ -124,6 +188,23 @@ npm run build
 cp .env dist/
 node dist/task.js
 ```
+
+### Tests
+
+`npm test` builds the task and drives the **compiled** `dist/task.js` as its own process
+against a stand-in CloudTAK and Skydio, then checks what it put on the wire. No credentials, no
+network and no live server: the stand-in binds an ephemeral loopback port, so the suite is safe
+to run anywhere and two runs cannot collide. It is what the `Test` step in CI runs.
+
+```sh
+npm test
+npm run coverage   # the same tests, with a coverage report for task.js
+```
+
+The stand-in requires a bearer token on every CloudTAK route and the API token on every Skydio
+route, and the suite asserts after each test that no route was called that it does not account
+for - so a change that stops authenticating, or starts calling something new, fails here rather
+than in a deployment.
 
 Run the scheduled flow with `node dist/task.js` or serve the webhook endpoint locally with
 `node dist/task.js control:webhooks` (listens on port 5002).

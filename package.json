@@ -8,7 +8,8 @@
     "scripts": {
         "lint": "oxlint --type-aware --deny-warnings --report-unused-disable-directives",
         "build": "tsc --build",
-        "test": "exit 0"
+        "test": "tsc --build && node --test \"dist/test/**/*.test.js\"",
+        "coverage": "tsc --build && node --test --experimental-test-coverage --test-coverage-exclude=\"dist/test/**\" \"dist/test/**/*.test.js\""
     },
     "author": "Nicholas Ingalls <nicholas.ingalls@state.co.us>",
     "license": "ISC",

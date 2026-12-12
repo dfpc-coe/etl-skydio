@@ -16,6 +16,11 @@
             "resource": "event:*",
             "required": true,
             "description": "Posts Skydio device and flight state alerts to the map"
+        },
+        {
+            "resource": "video:*",
+            "required": false,
+            "description": "Creates, renews and releases a video lease per streaming aircraft so the camera can be opened from the drone marker without a Skydio credential reaching any device. The lease is released when the aircraft stops streaming, so each flight gets a fresh unguessable URL - only used when SKYDIO_VIDEO_DELIVERY is set to lease"
         }
     ],
     "invocations": {

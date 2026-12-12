@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import https from 'node:https';
 import type { Static, TSchema } from '@sinclair/typebox';
 import { Type } from '@sinclair/typebox';
+import { Value } from '@sinclair/typebox/value';
 import type { Event } from '@tak-ps/etl';
 import type Schema from '@openaddresses/batch-schema';
 import ETL, { SchemaType, handler as internal, local, fetch, Feature, DataFlowType, InvocationType } from '@tak-ps/etl';
@@ -23,12 +24,23 @@ const InputSchema = Type.Object({
         description: 'Skydio Live Telemetry Websocket Base URL - Region specific, shown in Skydio Cloud: Settings > Devices > Vehicles > Connectivity'
     }),
     'SKYDIO_API_TOKEN_ID': Type.Optional(Type.String({
-        description: 'Skydio API Token ID - distinct from the token secret and copyable at any time from Settings > API Tokens. Skydio RTSPS streams are digest authenticated, so without this the video URL attached to the CoT cannot be played'
+        description: 'Skydio API Token ID - distinct from the token secret and copyable at any time from Settings > API Tokens. Skydio RTSPS streams are digest authenticated, so the stream cannot be opened without it. With SKYDIO_VIDEO_DELIVERY=direct the credentials are embedded in the CoT and reach every client on the channel - see the warning in the README. With SKYDIO_VIDEO_DELIVERY=lease they are used server-side only and never leave CloudTAK'
     })),
     'SKYDIO_VIDEO_STREAM': Type.String({
         default: 'color',
         enum: ['color', 'thermal', 'none'],
         description: 'Which camera stream to attach to the vehicle CoT - X10s publish both a color and a thermal stream, and a CoT carries a single video detail. Set to none to omit video entirely'
+    }),
+    'SKYDIO_VIDEO_DELIVERY': Type.String({
+        default: 'direct',
+        enum: ['direct', 'lease'],
+        description: 'How the camera stream reaches a TAK client. direct attaches Skydio\'s own RTSPS URL to the CoT, which requires SKYDIO_API_TOKEN_ID and therefore broadcasts the API credentials to every client on the channel. lease has CloudTAK pull the stream server-side and attaches the lease\'s HLS URL instead, so the credentials never leave the server - this requires a configured CloudTAK media server'
+    }),
+    'SKYDIO_VIDEO_LEASE_GRACE': Type.Integer({
+        default: 300,
+        minimum: 60,
+        maximum: 86400,
+        description: 'How many seconds after the last video frame a drone keeps its video URL, when SKYDIO_VIDEO_DELIVERY is set to lease. Long enough to change a battery and resume on the same URL; once it elapses the lease is released and the next stream gets a new unguessable URL that an old one cannot be replayed from. Renewal happens once per scheduled invocation, so the real window is this value plus up to one schedule interval. Must stay comfortably above the schedule interval, or a stream still running can lose its lease between invocations and change URL under anyone watching. CloudTAK refuses durations over 24 hours for a non-administrator'
     }),
     'WEBHOOK_URL': Type.Optional(Type.String({
         description: 'Public HTTPS URL of this Layer\'s Webhook endpoint. If set, the scheduled run will automatically register it with Skydio Cloud'
@@ -80,6 +92,97 @@ const EphemeralSchema = Type.Object({
         rtsp_url: Type.String(),
         stream_type: Type.String()
     })))
+});
+
+/**
+ * CloudTAK Video Lease responses - only the fields this Task reads are described,
+ * so an unrelated change to the lease shape upstream does not fail the Value.Check
+ *
+ * `layer` is assigned by CloudTAK from the credentials the request was made with,
+ * never by the caller, so it is what distinguishes this Layer's leases from leases
+ * an operator created by hand on the same connection
+ */
+const LeaseListItem = Type.Object({
+    id: Type.Union([Type.Number(), Type.String()]),
+    layer: Type.Optional(Type.Union([Type.Null(), Type.Number()])),
+    source_id: Type.Optional(Type.Union([Type.Null(), Type.String()])),
+    // null means a permanent lease, which this Task never creates
+    expiration: Type.Optional(Type.Union([Type.Null(), Type.String()]))
+});
+
+/**
+ * This Layer's schedule interval in seconds, or null when it cannot be read
+ *
+ * Only `rate(...)` is derived. A `cron(...)` schedule can be irregular - every
+ * weekday at 0900 has no single interval - so rather than guess at one, no
+ * interval is reported and no warning is raised for it
+ */
+function scheduleSeconds(cron: string | null | undefined): number | null {
+    if (cron === null || cron === undefined) return null;
+
+    const rate = /^rate\((\d+)\s+(minute|hour|day)s?\)$/i.exec(cron.trim());
+    if (rate === null) return null;
+
+    const every = Number(rate[1]);
+
+    switch (rate[2].toLowerCase()) {
+        case 'minute': return every * 60;
+        case 'hour': return every * 3600;
+        default: return every * 86400;
+    }
+}
+
+/**
+ * A lease whose grace period has run out
+ *
+ * An unparseable or absent expiration reads as live: releasing a lease we cannot
+ * reason about would be worse than leaving it, and a permanent lease is not ours
+ * to expire
+ */
+function expired(lease: Static<typeof LeaseListItem>): boolean {
+    if (lease.expiration === null || lease.expiration === undefined) return false;
+
+    const at = Date.parse(lease.expiration);
+
+    return !Number.isNaN(at) && at <= Date.now();
+}
+
+/**
+ * The delivery mode this invocation will actually use.
+ *
+ * SKYDIO_VIDEO_DELIVERY carries an `enum` so CloudTAK renders it as a dropdown, but that
+ * is a JSON Schema annotation and TypeBox does not enforce it - Value.Check accepts any
+ * string. A value typed into the wrong field, pasted in, or left behind by an older
+ * config therefore arrives here intact. Case and surrounding whitespace are unambiguous
+ * intent and are accepted.
+ *
+ * Anything still unrecognised resolves to lease, NEVER to direct. The two modes are not
+ * equally safe to guess at: direct embeds the Skydio API credentials in a CoT that
+ * reaches every client on the channel, so a value nobody chose must not be the reason
+ * that happens. Resolving to lease fails visibly instead - no video attached, and a line
+ * in the log naming the bad value. control() reports it once per invocation.
+ */
+function deliveryMode(env: Static<typeof InputSchema>): 'direct' | 'lease' {
+    return env.SKYDIO_VIDEO_DELIVERY.trim().toLowerCase() === 'direct' ? 'direct' : 'lease';
+}
+
+function deliveryRecognised(env: Static<typeof InputSchema>): boolean {
+    const raw = env.SKYDIO_VIDEO_DELIVERY.trim().toLowerCase();
+
+    return raw === 'direct' || raw === 'lease';
+}
+
+const LeaseList = Type.Object({
+    items: Type.Array(LeaseListItem),
+    total: Type.Number()
+});
+
+const HLSLease = Type.Object({
+    protocols: Type.Object({
+        hls: Type.Object({
+            url: Type.String()
+        })
+    })
 });
 
 const SkydioWebhook = Type.Object({
@@ -269,6 +372,59 @@ function streamUrl(env: Static<typeof InputSchema>, serial: string): string {
 }
 
 /**
+ * Put the API credentials into an RTSPS URL, replacing any already present
+ *
+ * Used for the upstream URL handed to a CloudTAK video lease. The URL Skydio sends on
+ * the `live_stream_status_changed` webhook arrives WITHOUT credentials, so it cannot be
+ * pulled as-is - MediaMTX would be refused with a 401 exactly as a TAK client is
+ *
+ * Done by string replacement rather than by assigning `username`/`password` on a URL,
+ * to stay consistent with streamUrl() above and because rtsps is a non-special scheme
+ */
+function withCredentials(env: Static<typeof InputSchema>, url: string): string {
+    if (!env.SKYDIO_API_TOKEN_ID) return url;
+
+    const auth = `${encodeURIComponent(env.SKYDIO_API_TOKEN_ID)}:${encodeURIComponent(env.SKYDIO_API_TOKEN)}@`;
+
+    return url.replace(/^(rtsps?:\/\/)(?:[^/@]*@)?/i, `$1${auth}`);
+}
+
+/**
+ * The video permission level CloudTAK refused, or null when the error is about
+ * something else. Its wording is fixed in `api/common/auth.ts`:
+ * `Layer token does not have the video:read permission` (and the same sentence
+ * for a Connection token)
+ *
+ * Matched on the MESSAGE because that is all there is: @tak-ps/etl's `fetch`
+ * rethrows `new Error(json.message)` and drops the status code, so a 403 cannot
+ * be told from a 404 by anything but its text
+ */
+function videoPermissionDenied(err: unknown): string | null {
+    const message = err instanceof Error ? err.message : String(err);
+    const found = /\bdoes not have the (video:[a-z*]+) permission\b/i.exec(message);
+
+    return found ? found[1] : null;
+}
+
+/**
+ * What to do about it, said in full
+ *
+ * This is the first thing every operator who turns on lease delivery meets,
+ * because `capabilities.json` declares `video:*` OPTIONAL: CloudTAK grants a
+ * declared permission by itself only where the Task marks it required
+ * (`LayerTaskUpdateModal.vue` - `permission.required || alreadyGranted`).
+ *
+ * Marking it required instead was considered and rejected. It would make every
+ * Skydio Layer ask for the video permission whether or not it delivers video,
+ * and a change whose whole argument is least privilege should not demand a
+ * permission it may never use. The cost of that choice is this message, so the
+ * message has to carry its own remedy
+ */
+function grantVideoAdvice(scope: string): string {
+    return `CloudTAK refused it for want of the ${scope} permission. Grant this Layer the video permission in CloudTAK: it is listed under Permissions Requested in the Layer's task settings, and because this Task declares it optional it is NOT granted for you. Granting video:* covers listing, minting, renewing and releasing. If this Layer is not meant to carry video at all, set SKYDIO_VIDEO_STREAM to none instead`;
+}
+
+/**
  * Build the CoT `__video` detail - `VideoAttributes` describes the stream and the
  * `ConnectionEntry` is what ATAK persists in its video library
  *
@@ -302,7 +458,8 @@ function statusToFeature(
     status: Static<typeof LiveStatus>,
     opts: {
         vehicle?: Static<typeof SkydioVehicle>,
-        stream?: { rtsp_url: string, stream_type: string }
+        stream?: { rtsp_url: string, stream_type: string },
+        lease?: string
     } = {}
 ): Static<typeof Feature.InputFeature> {
     const callsign = status.nickname || opts.vehicle?.name || status.serial;
@@ -362,7 +519,20 @@ function statusToFeature(
     // authoritative for the stream the pilot actually started. Otherwise fall back to the
     // documented URL structure so video still works on layers without webhooks wired up
     if (env.SKYDIO_VIDEO_STREAM !== 'none') {
-        if (opts.stream) {
+        if (deliveryMode(env) === 'lease') {
+            // A lease is the only playable URL in this mode. Without one, no video detail
+            // is attached at all - falling back to Skydio's own URL would put a button on
+            // the marker that answers 401 on every device, which is the failure this mode
+            // exists to remove. Leases are resolved once per invocation in control()
+            if (opts.lease) {
+                feat.properties.video = videoDetail(
+                    `skydio-${status.serial}`,
+                    callsign,
+                    opts.lease,
+                    opts.stream ? opts.stream.stream_type : env.SKYDIO_VIDEO_STREAM
+                );
+            }
+        } else if (opts.stream) {
             feat.properties.video = videoDetail(
                 `skydio-${status.serial}`,
                 callsign,
@@ -514,7 +684,8 @@ export default class Task extends ETL {
     async stream(
         env: Static<typeof InputSchema>,
         vehicles: Static<typeof SkydioVehicle>[],
-        duration: number
+        duration: number,
+        leaseUrls: Map<string, string>
     ): Promise<void> {
         const byserial = new Map(vehicles.map((vehicle) => [vehicle.vehicle_serial, vehicle]));
         const eph = await this.ephemeral(EphemeralSchema);
@@ -541,7 +712,8 @@ export default class Task extends ETL {
                     features: Array.from(latest.values()).map((status) => {
                         return statusToFeature(env, status, {
                             vehicle: byserial.get(status.serial),
-                            stream: streams[status.serial]
+                            stream: streams[status.serial],
+                            lease: leaseUrls.get(status.serial)
                         });
                     })
                 };
@@ -866,10 +1038,203 @@ export default class Task extends ETL {
     }
 
     /**
+     * Create or renew one CloudTAK video lease per streaming aircraft and return the
+     * playable HLS URL for each, keyed by vehicle serial
+     *
+     * CloudTAK pulls the Skydio stream server-side, so the API credentials stay on the
+     * server and the CoT carries an ordinary HLS URL that needs no credential at all.
+     * The lease path is a server-side randomUUID, so the URL is unguessable.
+     *
+     * Called ONCE PER INVOCATION rather than per submission. statusToFeature() runs on
+     * every flush - every SUBMIT_INTERVAL seconds for the whole STREAM_DURATION budget -
+     * so minting from there would issue tens of lease writes a minute per aircraft.
+     *
+     * Leases are keyed by `source_id` and renewed in place while a stream is running,
+     * so a stream never changes URL under a client that is watching it. Renewal simply
+     * stops when the stream does, and a lease that has run past SKYDIO_VIDEO_LEASE_GRACE
+     * is released - so the next stream mints a fresh path and an old URL cannot be
+     * replayed. The expiry CloudTAK already stores is the only clock involved.
+     */
+    async leases(
+        env: Static<typeof InputSchema>,
+        layer: { id: number, connection: number | null },
+        vehicles: Static<typeof SkydioVehicle>[],
+        streams: Record<string, { rtsp_url: string, stream_type: string } | undefined>
+    ): Promise<Map<string, string>> {
+        const urls: Map<string, string> = new Map();
+
+        if (layer.connection === null) {
+            console.error('not ok - the Layer is not attached to a Connection, so no video lease can be requested');
+            return urls;
+        }
+
+        // Minting a lease with no credentials to pull with would produce a video
+        // button that fails on every device - the same fault this mode exists to
+        // remove - so refuse rather than hand back something unplayable
+        if (!env.SKYDIO_API_TOKEN_ID) {
+            console.error('not ok - SKYDIO_VIDEO_DELIVERY is set to lease but SKYDIO_API_TOKEN_ID is empty, so CloudTAK would pull the stream unauthenticated and Skydio would answer 401. No lease is requested and no video is attached. In lease mode the Token ID stays on the server and is never put in a CoT, so it is safe to set');
+            return urls;
+        }
+
+        // Only aircraft actually streaming get a lease - a lease for a grounded vehicle
+        // would have MediaMTX dialling an upstream that answers 404
+        const streaming = vehicles.filter((vehicle) => {
+            return vehicle.is_live_streaming === true || streams[vehicle.vehicle_serial] !== undefined;
+        });
+
+        // Existing leases this Layer owns, so a second invocation renews rather than
+        // minting a duplicate for every aircraft every minute
+        //
+        // Listed even when nothing is streaming, because that is exactly when leases
+        // from the last flight need releasing
+        const leaseMap: Map<string, Static<typeof LeaseListItem>> = new Map();
+        const stale: [string, Static<typeof LeaseListItem>][] = [];
+
+        // The page size, named once. It appears in the request and in the test for
+        // another page, and two copies of it that drifted apart would stop the walk early
+        const PAGE = 50;
+        // A bound on the walk rather than trust in a third party's `total`. 50 pages is
+        // 2,500 leases on one Connection, far past any real fleet. Without it a `total`
+        // that never agrees with what is served reads as "there is always another page",
+        // and since the list is read BEFORE any telemetry is sent, that costs every
+        // position this run and not just the video
+        const MAX_PAGES = 50;
+
+        let page = 0;
+        for (;;) {
+            const body: unknown = await this.fetch(`/api/connection/${layer.connection}/video/lease?limit=${PAGE}&page=${page}`);
+            if (!Value.Check(LeaseList, body)) throw new Error('Unexpected Video Lease List response');
+            const list = body;
+
+            for (const lease of list.items) {
+                if (lease.layer === layer.id && lease.source_id) {
+                    if (expired(lease)) {
+                        stale.push([lease.source_id, lease]);
+                    } else {
+                        leaseMap.set(lease.source_id, lease);
+                    }
+                }
+            }
+            ++page;
+
+            // A page shorter than the limit is the end of the list whatever `total`
+            // claims, which is the stop that fires in practice
+            if (list.total <= PAGE * page || list.items.length < PAGE) break;
+
+            if (page >= MAX_PAGES) {
+                console.error(`not ok - stopped reading the video lease list at ${MAX_PAGES} pages with ${list.total} reported. A lease past that point is neither renewed nor released, so an aircraft may change video URL mid-stream. This Connection holds far more leases than this Layer can account for`);
+                break;
+            }
+        }
+
+        // What makes the URL rotate: a lease is released once its grace period has run
+        // out, so the next stream finds none and CloudTAK mints a fresh path for it
+        //
+        // Deliberately NOT released the moment a stream stops. A dropped link, a paused
+        // stream and a battery change all look identical from here, and taking the URL
+        // away on each of them would rotate it several times within one sortie. The
+        // lease is renewed while a stream is running and simply not renewed while it is
+        // not, so the expiry it already carries IS the "how long has this been down"
+        // clock - no state of our own, and nothing to get out of step with the fleet.
+        //
+        // The effect: resume inside the grace window and the stream keeps its URL, which
+        // also means nobody watching is interrupted. Stay down past it and the next
+        // stream is a new URL that cannot be replayed from an old one.
+        //
+        // It also stops a Layer accumulating one lease for every aircraft it has ever
+        // seen, which is what rolling renewal on its own does
+        for (const [serial, lease] of stale) {
+            try {
+                await this.fetch(`/api/connection/${layer.connection}/video/lease/${lease.id}`, {
+                    method: 'DELETE'
+                });
+                console.log(`ok - ${serial} has been off the air past its lease, so the lease is released and its next stream gets a new URL`);
+            } catch (err) {
+                // Not worth failing an invocation over, but it does mean the next stream
+                // may reuse this URL, so it is logged as a cause rather than a mystery
+                const denied = videoPermissionDenied(err);
+
+                if (denied) {
+                    console.error(`not ok - ${serial} expired video lease could not be released, so its URL may not rotate. ${grantVideoAdvice(denied)}`);
+                } else {
+                    console.error(`not ok - ${serial} expired video lease could not be released, so its URL may not rotate`, err instanceof Error ? err.message : err);
+                }
+            }
+        }
+
+        if (streaming.length === 0) return urls;
+
+        for (const vehicle of streaming) {
+            const serial = vehicle.vehicle_serial;
+            const stream = streams[serial];
+
+            // The webhook URL is authoritative for the stream the pilot started, but it
+            // arrives without credentials, so they have to be put back before the pull
+            const proxy = stream
+                ? withCredentials(env, stream.rtsp_url)
+                : streamUrl(env, serial);
+
+            const existing = leaseMap.get(serial);
+
+            try {
+                const lease: unknown = await this.fetch(existing
+                    ? `/api/connection/${layer.connection}/video/lease/${existing.id}`
+                    : `/api/connection/${layer.connection}/video/lease`, {
+                    method: existing ? 'PATCH' : 'POST',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({
+                        name: vehicle.name || serial,
+                        // The grace period, pushed forward on every invocation a stream is
+                        // running, and set by the operator because how long a dead link
+                        // may keep a working URL is a local judgement, not ours
+                        duration: env.SKYDIO_VIDEO_LEASE_GRACE,
+                        source_id: serial,
+                        source_type: 'uas-rotor',
+                        source_model: vehicle.vehicle_class || 'Skydio',
+                        // A secure lease is usable by a Task - the credentials come back
+                        // in the lease object beside the templated protocol URL, and the
+                        // caller substitutes them (etl-shotover does exactly this). We do
+                        // not, because substituting them would put user:pass back into the
+                        // CoT marker, which is the leak this delivery mode exists to
+                        // remove. The unguessable lease path is the protection instead.
+                        secure: false,
+                        proxy
+                    })
+                });
+
+                if (Value.Check(HLSLease, lease)) {
+                    urls.set(serial, lease.protocols.hls.url);
+                } else {
+                    console.error(`not ok - ${serial} lease carried no HLS URL - check that the CloudTAK media server is configured and that HLS is enabled`);
+                }
+            } catch (err) {
+                // One aircraft failing to get a lease must not cost the whole fleet its
+                // positions - that marker simply carries no video detail this run
+                //
+                // Checked per aircraft as well as at the top: a Layer can hold video:read
+                // and not video:create, in which case the list succeeds and only the mint
+                // is refused - and then the top-level check never sees it
+                const denied = videoPermissionDenied(err);
+
+                if (denied) {
+                    console.error(`not ok - ${serial} video lease failed, so its marker carries no video. ${grantVideoAdvice(denied)}`);
+                } else {
+                    console.error(`not ok - ${serial} video lease failed`, err instanceof Error ? err.message : err);
+                }
+            }
+        }
+
+        return urls;
+    }
+
+    /**
      * Schedule Invocation - ensures the Skydio Webhook is registered and streams
      * Live Telemetry for any vehicle currently in flight
      */
     async control(): Promise<void> {
+        const started = Date.now();
         const env = await this.env(InputSchema);
         const layer = await this.fetchLayer();
 
@@ -889,13 +1254,102 @@ export default class Task extends ETL {
 
         if (active.length === 0) {
             console.log('ok - no vehicles currently in flight');
+
+            // An idle fleet is exactly WHEN a lease goes stale, so the release pass has
+            // to run here too. This used to sit below the return, which meant a lease
+            // was only ever released while something was airborne - and nothing is
+            // airborne overnight, which is when every lease expires
+            //
+            // leases() walks the list, releases what has expired, and returns before
+            // minting when nothing is streaming, so handing it the empty `active` set
+            // does the housekeeping and nothing else
+            //
+            // The two guards inside leases() are repeated here rather than relied on:
+            // theirs is a message for an operator whose video is missing, and on this
+            // path they would print once a minute, forever, for a Layer that simply
+            // does not carry video
+            if (env.SKYDIO_VIDEO_STREAM !== 'none'
+                && deliveryMode(env) === 'lease'
+                && layer.connection !== null
+                && env.SKYDIO_API_TOKEN_ID) {
+                try {
+                    // `streams` is only read for aircraft in the list it is handed, and
+                    // that list is empty here, so there is no ephemeral state to fetch
+                    await this.leases(env, layer, active, {});
+                } catch (err) {
+                    // Housekeeping must not turn an idle invocation into a failure
+                    const denied = videoPermissionDenied(err);
+
+                    if (denied) {
+                        console.error(`not ok - expired video leases could not be released while the fleet is idle, so their URLs may not rotate. ${grantVideoAdvice(denied)}`);
+                    } else {
+                        console.error(err);
+                    }
+                }
+            }
+
             return;
         }
 
-        // Leave enough of the Lambda timeout budget to flush the final submission
-        const duration = Math.min(env.STREAM_DURATION, Math.max(10, layer.timeout - 15)) * 1000;
+        // Resolved before streaming starts so every submission in this invocation
+        // carries the same URL, and so the lease writes happen once rather than once
+        // per flush. Matches how the webhook-supplied URL is already read once per run
+        // The dropdown cannot be relied on to have been used - see deliveryMode()
+        if (!deliveryRecognised(env)) {
+            console.error(`not ok - SKYDIO_VIDEO_DELIVERY is "${env.SKYDIO_VIDEO_DELIVERY}", which is neither direct nor lease. Treating it as lease, because assuming direct would publish the Skydio API credentials to every client on the channel. Set it to one of the two values the dropdown offers`);
+        }
 
-        await this.stream(env, active, duration);
+        // Said once per invocation, and only where a credential can actually reach a
+        // client: with no Token ID nothing is embedded to begin with, and with video off
+        // no URL is attached at all. It is scoped to the constructed URL on purpose - a
+        // webhook's own rtsp_url arrives without credentials and is published as it came,
+        // so an aircraft covered by a webhook is not the one leaking
+        if (env.SKYDIO_VIDEO_STREAM !== 'none'
+            && deliveryMode(env) === 'direct'
+            && env.SKYDIO_API_TOKEN_ID) {
+            console.warn('warn - SKYDIO_VIDEO_DELIVERY is direct and SKYDIO_API_TOKEN_ID is set, so every streaming aircraft this Layer has no webhook stream URL for gets a constructed URL carrying <token_id>:<token_secret> in its CoT. That reaches every client on the Layer channels and ATAK keeps it in its video library, so anyone who receives one holds a working Skydio API token for the organization. Set SKYDIO_VIDEO_DELIVERY to lease to keep the credential on the server, or clear SKYDIO_API_TOKEN_ID to publish a URL without it - the stream will not play unaided, but nothing is leaked');
+        }
+
+        let leaseUrls: Map<string, string> = new Map();
+        if (env.SKYDIO_VIDEO_STREAM !== 'none' && deliveryMode(env) === 'lease') {
+            // The one misconfiguration the schema's own minimum cannot catch, because it
+            // depends on the schedule rather than on the value: a grace period that does
+            // not outlast the gap between invocations expires while an aircraft is still
+            // streaming, and the URL changes under anyone watching it. Twice the interval
+            // is the floor worth warning at - it is what leaves room for one invocation
+            // to be missed
+            const interval = scheduleSeconds(layer.incoming?.cron);
+            if (interval !== null && env.SKYDIO_VIDEO_LEASE_GRACE < interval * 2) {
+                console.warn(`warn - SKYDIO_VIDEO_LEASE_GRACE is ${env.SKYDIO_VIDEO_LEASE_GRACE}s but this Layer runs every ${interval}s, which leaves no margin for a missed invocation. A lease can expire while its aircraft is still streaming, changing the video URL under anyone watching. Set the grace period to at least ${interval * 2}s, or run the Layer more often`);
+            }
+
+            try {
+                const eph = await this.ephemeral(EphemeralSchema);
+                leaseUrls = await this.leases(env, layer, active, eph.streams ?? {});
+                if (leaseUrls.size > 0) console.log(`ok - ${leaseUrls.size} video lease(s) ready`);
+            } catch (err) {
+                // Positions matter more than video - report and carry on without it
+                const denied = videoPermissionDenied(err);
+
+                if (denied) {
+                    console.error(`not ok - no video lease could be requested, so no video is attached to any marker this run. Positions are unaffected. ${grantVideoAdvice(denied)}`);
+                } else {
+                    console.error(err);
+                }
+            }
+        }
+
+        // Leave enough of the Lambda timeout budget to flush the final submission
+        // The budget has to come off what is LEFT, not off the whole invocation. The 15
+        // second margin against the Layer timeout was sized when the only work before
+        // this point was registering the webhook and listing the fleet; resolving leases
+        // also happens before it now, and that work grows with the number of aircraft.
+        // Spending the full STREAM_DURATION on top of it is how an invocation overruns
+        // its timeout and is killed mid-stream
+        const spent = (Date.now() - started) / 1000;
+        const duration = Math.min(env.STREAM_DURATION, Math.max(10, layer.timeout - 15 - spent)) * 1000;
+
+        await this.stream(env, active, duration, leaseUrls);
     }
 }
 
