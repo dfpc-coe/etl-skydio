@@ -5,6 +5,7 @@ import { Type } from '@sinclair/typebox';
 import type { Event } from '@tak-ps/etl';
 import type Schema from '@openaddresses/batch-schema';
 import ETL, { SchemaType, handler as internal, local, fetch, Feature, DataFlowType, InvocationType } from '@tak-ps/etl';
+import { isSafeUrl } from '@tak-ps/node-safeurl';
 
 /**
  * The Input Schema contains the environment object that will be requested via the CloudTAK UI
@@ -521,6 +522,14 @@ export default class Task extends ETL {
         const streams = eph.streams ?? {};
 
         const url = new URL('/data', env.SKYDIO_STREAM_URL);
+
+        if (!process.env.SKYDIO_UNSAFE_URLS) {
+            const check = new URL(url.pathname, url);
+            check.protocol = url.protocol === 'ws:' ? 'http:' : 'https:';
+
+            const { safe, reason } = await isSafeUrl(check.toString());
+            if (!safe) throw new Error(`Blocked URL: ${reason ?? 'unsafe'}`);
+        }
         url.searchParams.set('skydioSerials', Array.from(byserial.keys()).join(','));
         url.searchParams.set('token', env.SKYDIO_API_TOKEN);
 

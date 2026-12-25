@@ -10,11 +10,17 @@
 
 ## Version History
 
+### Pending Release
+
+### v1.6.0 - 2026-12-25
+
+- :bug: The telemetry web socket connected to its configured host without the SSRF check the REST API calls already had
+- :arrow_up: Update `@tak-ps/node-safeurl` to v1.11.0 - guards the connect address against DNS rebinding and drops credential headers on a cross-origin redirect
+- :rocket: Pass the tag name to the release workflow through the environment & add a `.dockerignore`
+
 ### v1.5.0
 
 - :arrow_up: Update Core Dependencies
-
-### Pending Release
 
 ### v1.4.0
 
@@ -45,4 +51,3 @@
 - :tada: RTSP live stream URLs attached to vehicle CoTs as video details
 - :tada: Optional completed flight track import as LineStrings
 - :rocket: Initial Approach
-
